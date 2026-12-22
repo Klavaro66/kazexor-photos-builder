@@ -1,0 +1,412 @@
+name: Build Modules
+on:
+  workflow_call:
+    inputs:
+      from_ci:
+        type: boolean
+        required: false
+        default: true
+      app:
+        type: string
+        required: false
+        default: ""
+      # set by the CI `force_build` input: a forced build with no app may
+      # intentionally rebuild the whole config when there are no updates
+      force:
+        type: boolean
+        required: false
+        default: false
+
+  workflow_dispatch:
+    inputs:
+      app:
+        description: "Only build this app table (optional)"
+        required: false
+        type: string
+        default: ""
+
+jobs:
+  run:
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    concurrency:
+      group: build
+      cancel-in-progress: false
+    env:
+      # tells utils.sh the bypass solver is already running as a service
+      # container, so it skips the on-demand `docker run` path entirely
+      CF_SOLVER_URL: http://localhost:8000
+    services:
+      cf-solver:
+        image: ghcr.io/sarperavci/cloudflarebypassforscraping:latest
+        ports:
+          - 8000:8000
+    steps:
+      - uses: actions/setup-java@v6
+        with:
+          distribution: "zulu"
+          java-version: "21"
+
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          submodules: true
+
+      - name: Restore stock APK cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            temp/*.apk
+            temp/*.apkm
+            temp/apkeditor.jar
+            temp/cache_manifest.txt
+          key: apks-${{ github.run_id }}
+          restore-keys: |
+            apks-
+
+      - name: Install tools
+        run: |
+          curl -sL https://github.com/EFForg/apkeep/releases/latest/download/apkeep-x86_64-unknown-linux-gnu -o apkeep
+          chmod +x apkeep
+          sudo mv apkeep /usr/local/bin/apkeep
+          sudo apt-get update
+          sudo apt-get install -y aapt
+          pipx install gplaydl
+
+      - name: Update config
+        if: ${{ inputs.from_ci || inputs.app != '' }}
+        env:
+          APP: ${{ inputs.app }}
+          FORCE: ${{ inputs.force }}
+          # config_update talks to the GitHub API for every patch source. Without
+          # a token those calls are unauthenticated, hit the 60/hour limit and
+          # fail with 403; config_update then finds no updates and no
+          # config.json is written, so the build falls back to the whole
+          # config.toml and rebuilds every app. The check job always had the
+          # token, which is why it still triggered the build.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -n "$APP" ]; then
+            # A forced build after adding an app builds just that table. This
+            # avoids either skipping the new app or rebuilding the whole config.
+            source utils.sh
+            set_prebuilts
+            toml_prep config.toml
+
+            # build.md is the machine-readable log that the next config_update
+            # run uses to decide which apps still need building. Keep the
+            # entries for every app we are not rebuilding here; otherwise the
+            # next run thinks those apps were never built and rebuilds all of
+            # them.
+            mkdir -p "$TEMP_DIR"
+            : > "$TEMP_DIR/skipped"
+            if git show origin/update:build.md > build_prev.md 2>/dev/null; then
+              grep '^Patches: ' build_prev.md >> "$TEMP_DIR/skipped" || true
+              while IFS= read -r table; do
+                [ -n "$table" ] || continue
+                [ "$table" = "$APP" ] && continue
+                grep -m1 "^${table}:" build_prev.md >> "$TEMP_DIR/skipped" 2>/dev/null || true
+              done < <(toml_get_table_names)
+            fi
+
+            jq --arg k "$APP" \
+              'to_entries | map(select(.key == $k or (.value | type != "object"))) | from_entries' \
+              <<< "$__TOML__" > config.json
+          elif git checkout origin/update build.md; then
+            UPDATE_CFG=$(./build.sh config.toml --config-update)
+            if [ -n "$UPDATE_CFG" ]; then
+              echo "$UPDATE_CFG" > config.json
+            elif [ "$FORCE" = "true" ]; then
+              # Explicitly forced full build with no detected updates.
+              echo "Forced build: config update found nothing, using the full config."
+            else
+              # The check job only starts this workflow when it saw updates.
+              # An empty result here means the lookups failed (usually an API
+              # 403), not that every app is up to date. Never turn that into a
+              # full catalog rebuild.
+              echo "::error::config update produced no config; refusing to rebuild the whole catalog"
+              exit 1
+            fi
+          fi
+
+
+      - name: Get next version code
+        id: next_ver_code
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG=$(gh release list -L 1 | awk -F '\t' '{print $3}')
+          if [ -z "$TAG" ]; then TAG=0; fi
+          echo "NEXT_VER_CODE=$((TAG + 1))" >> $GITHUB_OUTPUT
+
+      - name: Prepare signing keystore
+        env:
+          RVB_KEYSTORE_B64: ${{ secrets.RVB_KEYSTORE_B64 }}
+          RVB_KEYSTORE_PASS: ${{ secrets.RVB_KEYSTORE_PASS }}
+          RVB_KEYSTORE_ALIAS: ${{ secrets.RVB_KEYSTORE_ALIAS }}
+        run: |
+          if [ -z "$RVB_KEYSTORE_B64" ] || [ -z "$RVB_KEYSTORE_PASS" ] || [ -z "$RVB_KEYSTORE_ALIAS" ]; then
+            echo "::error::Missing signing secrets (RVB_KEYSTORE_B64, RVB_KEYSTORE_PASS, RVB_KEYSTORE_ALIAS)."
+            exit 1
+          fi
+          KS_PATH="${RUNNER_TEMP}/signing.p12"
+          printf '%s' "$RVB_KEYSTORE_B64" | base64 -d > "$KS_PATH"
+          chmod 600 "$KS_PATH"
+          {
+            echo "RVB_KEYSTORE=${KS_PATH}"
+            echo "RVB_PATCHER_KEYSTORE=${KS_PATH}"
+            echo "RVB_KEYSTORE_PASS=${RVB_KEYSTORE_PASS}"
+            echo "RVB_KEYSTORE_ENTRY_PASS=${RVB_KEYSTORE_PASS}"
+            echo "RVB_KEYSTORE_ALIAS=${RVB_KEYSTORE_ALIAS}"
+          } >> "$GITHUB_ENV"
+
+      - name: Build modules/APKs
+        run: if [ -f "config.json" ]; then ./build.sh config.json; else ./build.sh config.toml; fi
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          NEXT_VER_CODE: ${{ steps.next_ver_code.outputs.NEXT_VER_CODE }}
+
+      - name: Clean up signing keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/signing.p12"
+
+      - name: Prune stock APK cache
+        if: always()
+        run: .github/scripts/apk_cache.sh temp prune
+
+      - name: Write cache manifest
+        if: always()
+        run: .github/scripts/apk_cache.sh temp manifest
+
+      - name: Save stock APK cache
+        if: always() && hashFiles('temp/cache_manifest.txt') != ''
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            temp/*.apk
+            temp/*.apkm
+            temp/apkeditor.jar
+            temp/cache_manifest.txt
+          key: apks-${{ hashFiles('temp/cache_manifest.txt') }}
+
+      - name: Generate build report
+        run: |
+          source utils.sh
+          set_prebuilts
+          if [ -f config.json ]; then
+            toml_prep config.json
+          else
+            toml_prep config.toml
+          fi
+          echo "$__TOML__" > config_full.json
+
+          cat << 'EOF' > gen_report.py
+          import json
+          import os
+
+          with open("config_full.json", "r") as f:
+              config = json.load(f)
+
+          built_files = set(os.listdir("build")) if os.path.isdir("build") else set()
+          failed = []
+
+          for table, data in config.items():
+              if not isinstance(data, dict):
+                  continue
+              enabled = data.get("enabled", True)
+              if enabled == False or enabled == "false":
+                  continue
+              app_name = data.get("app-name", table)
+              app_name_l = app_name.lower().replace(" ", "-")
+
+              main_rv_brand = config.get("rv-brand", "ReVanced")
+              rv_brand = data.get("rv-brand", main_rv_brand)
+              rv_brand_f = rv_brand.lower().replace(" ", "-")
+
+              prefix = f"{app_name_l}-{rv_brand_f}"
+
+              if not any(f.startswith(prefix) for f in built_files):
+                  failed.append(table)
+
+          if failed:
+              os.makedirs("build", exist_ok=True)
+              with open("build/failed.txt", "w") as f:
+                  f.write("\n".join(failed))
+              print("Failed apps:")
+              for t in failed:
+                  print(f"  - {t}")
+              # the failed list is the only part that belongs in the release
+              # body; build.md stays machine-readable for config_update
+              for notes in ("release_notes.md",):
+                  if os.path.exists(notes):
+                      with open(notes, "a") as f:
+                          f.write("\n### Failed to build\n")
+                          for t in failed:
+                              f.write(f"- ❌ `{t}`\n")
+          else:
+              print("All apps built successfully.")
+          EOF
+          python3 gen_report.py
+
+      - name: Get output
+        id: get_output
+        run: |
+          DELIM="$(openssl rand -hex 8)"
+          echo "BUILD_LOG<<${DELIM}" >> "$GITHUB_OUTPUT"
+          # release_notes.md is the short human body; build.md is the full
+          # machine log that later runs parse
+          if [ -f release_notes.md ]; then
+            cat release_notes.md >> "$GITHUB_OUTPUT"
+          elif [ -f build.md ]; then
+            cat build.md >> "$GITHUB_OUTPUT"
+          fi
+          echo "${DELIM}" >> "$GITHUB_OUTPUT"
+          [ -f build.md ] && cp -f build.md build.tmp || true
+
+      - name: Generate package_ids.json
+        run: |
+          source utils.sh
+          set_prebuilts
+          if [ -f config.json ]; then
+            toml_prep config.json
+          else
+            toml_prep config.toml
+          fi
+          echo "$__TOML__" > config_full.json
+
+          cat << 'EOF' > gen_pkg_ids.py
+          import json
+          import os
+          import subprocess
+          import re
+
+          with open("config_full.json", "r") as f:
+              config = json.load(f)
+
+          package_ids = {}
+          built_files = os.listdir("build") if os.path.isdir("build") else []
+
+          for table, data in config.items():
+              if not isinstance(data, dict):
+                  continue
+              app_name = data.get("app-name", table)
+              app_name_l = app_name.lower().replace(" ", "-")
+
+              main_rv_brand = config.get("rv-brand", "ReVanced")
+              rv_brand = data.get("rv-brand", main_rv_brand)
+              rv_brand_f = rv_brand.lower().replace(" ", "-")
+
+              prefix = f"{app_name_l}-{rv_brand_f}"
+
+              for f in built_files:
+                  if f.startswith(prefix) and f.endswith(".apk"):
+                      try:
+                          out = subprocess.check_output(["aapt", "dump", "badging", os.path.join("build", f)]).decode("utf-8")
+                          m = re.search(r"package: name='([^']+)'", out)
+                          if m:
+                              package_ids[app_name_l] = m.group(1)
+                      except Exception:
+                          pass
+                      break
+
+          with open("build/package_ids.json", "w") as f:
+              json.dump(package_ids, f)
+          EOF
+          python3 gen_pkg_ids.py
+
+      - name: Upload release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.next_ver_code.outputs.NEXT_VER_CODE }}
+          BODY: ${{ steps.get_output.outputs.BUILD_LOG }}
+          UPLOAD_CONCURRENCY: "12"
+        run: |
+          if ! compgen -G 'build/*.apk' >/dev/null && ! compgen -G 'build/*.zip' >/dev/null; then
+            echo "No builds succeeded, skipping release!"
+            exit 0
+          fi
+
+          upload_one() {
+            local f="$1" attempt
+            for attempt in 1 2 3; do
+              if gh release upload "$TAG" "$f" --clobber; then
+                return 0
+              fi
+              sleep $((attempt * 5))
+            done
+            echo "::error::Failed to upload ${f}"
+            return 1
+          }
+          export -f upload_one
+          export TAG
+
+          mapfile -t files < <(find build -maxdepth 1 -type f | sort)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "Release ${TAG}" --notes "$BODY"
+            rest=("${files[@]}")
+          else
+            # seed the release with the first asset so it is never asset-less
+            gh release create "$TAG" "${files[0]}" --title "Release ${TAG}" --notes "$BODY"
+            rest=("${files[@]:1}")
+          fi
+
+          if [ "${#rest[@]}" -gt 0 ]; then
+            printf '%s\0' "${rest[@]}" |
+              xargs -0 -P "$UPLOAD_CONCURRENCY" -n 1 bash -c 'upload_one "$@"' _
+          fi
+
+      - name: Update modules changelog and update json
+        id: update_config
+        run: |
+          if ! compgen -G 'build/*.apk' >/dev/null && ! compgen -G 'build/*.zip' >/dev/null; then
+            echo "No builds succeeded, skipping changelog update."
+            exit 0
+          fi
+          git checkout -f update || git switch --discard-changes --orphan update
+          cp -f build.tmp build.md
+          get_update_json() {
+            echo "{
+            \"version\": \"$1\",
+            \"versionCode\": ${{ steps.next_ver_code.outputs.NEXT_VER_CODE }},
+            \"zipUrl\": \"$2\",
+            \"changelog\": \"https://raw.githubusercontent.com/$GITHUB_REPOSITORY/update/build.md\"
+          }"
+          }
+
+          cd build || { echo "build folder not found"; exit 1; }
+          for OUTPUT in *module*.zip; do
+            [ "$OUTPUT" = "*module*.zip" ] && continue
+            ZIP_S=$(unzip -p "$OUTPUT" module.prop)
+            if ! UPDATE_JSON=$(echo "$ZIP_S" | grep updateJson); then continue; fi
+            UPDATE_JSON="${UPDATE_JSON##*/}"
+            VER=$(echo "$ZIP_S" | grep version=)
+            VER="${VER##*=}"
+            DLURL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/${{ steps.next_ver_code.outputs.NEXT_VER_CODE }}/${OUTPUT}"
+            get_update_json "$VER" "$DLURL" >"../$UPDATE_JSON"
+          done
+          cd ..
+
+          find . -name "*-update.json" | grep . || : >dummy-update.json
+
+      - name: Commit module json changes
+        run: |
+          if ! compgen -G 'build/*.apk' >/dev/null && ! compgen -G 'build/*.zip' >/dev/null; then
+            echo "No builds succeeded, skipping commit."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+
+          git add build.md *-update.json
+
+          if ! git diff --cached --quiet; then
+            git commit -m "Bump version ${{ steps.next_ver_code.outputs.NEXT_VER_CODE }}"
+            git push origin HEAD:update
+          else
+            echo "no changes!"
+          fi

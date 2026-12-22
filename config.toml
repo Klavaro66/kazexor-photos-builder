@@ -1,0 +1,5 @@
+parallel-jobs = 2
+dpi = "nodpi anydpi"
+remove-rv-integrations-checks = false
+
+app-configs = "configs"

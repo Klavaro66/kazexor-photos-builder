@@ -1,0 +1,17 @@
+*.apk
+*.zip
+/site/apps
+/site/data.json
+/temp
+/build
+test*
+/logs
+build.md
+cmpr
+__pycache__/
+build.json
+/.direnv
+release_notes.md
+*.keystore
+*.p12
+*.jks

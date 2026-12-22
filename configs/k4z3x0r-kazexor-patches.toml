@@ -1,0 +1,26 @@
+# k4z3x0r/kazexor-patches
+#
+# Patches bundle: https://github.com/k4z3x0r/kazexor-patches
+# CLI:            https://github.com/MorpheApp/morphe-cli
+
+# every <source>-dlurl below is tried in DL_SRCS order
+# (morphe, aptoide, apkeep, apkcombo, apkmirror, apkpure, archive, direct, gplaydl, uptodown) and the next one
+# is used when the current one cannot serve the required version.
+
+# k4z3x0r/kazexor-patches — Google Photos (without MicroG / GmsCore support)
+
+[Google-Photos-k4z3x0r]
+patches-source  = "k4z3x0r/kazexor-patches"
+cli-source      = "MorpheApp/morphe-cli"
+rv-brand        = "k4z3x0r"
+app-name        = "Google-Photos"
+build-mode      = "both"
+module-prop-name= "google-photos-k4z3x0r"
+morphe-dlurl    = "com.google.android.apps.photos"
+aptoide-dlurl   = "com.google.android.apps.photos"
+apkeep-dlurl    = "com.google.android.apps.photos"
+apkmirror-dlurl = "https://www.apkmirror.com/apk/google-inc/photos/"
+apkpure-dlurl   = "https://apkpure.net/google-photos/com.google.android.apps.photos"
+gplaydl-dlurl   = "com.google.android.apps.photos"
+include-stock   = "split"
+excluded-patches= '"GmsCore / MicroG-RE support"'
