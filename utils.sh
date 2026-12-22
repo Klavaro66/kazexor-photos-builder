@@ -832,8 +832,8 @@ release_notes_from_build_md() {
 		printf '**%s apps built**' "$built"
 		if [ "$unchanged" -gt 0 ]; then printf ' · %s unchanged' "$unchanged"; fi
 		printf '.\n\n'
-		printf 'Install [Microg](https://github.com/ReVanced/GmsCore/releases) for non-root YouTube and YT Music APKs\n'
-		printf 'Use [zygisk-detach](https://github.com/j-hc/zygisk-detach) to detach YouTube and YT Music modules from Play Store\n'
+		printf 'Built without MicroG / GmsCore patch (stock Play Services mode).\n'
+		printf 'Use [zygisk-detach](https://github.com/j-hc/zygisk-detach) to detach the Magisk/KernelSU module from Play Store.\n'
 		if [ -n "$patches" ]; then printf '\n### Patches\n%s\n' "$patches"; fi
 		printf '\n'
 	} >"$out"
